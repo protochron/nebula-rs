@@ -169,3 +169,70 @@ async fn a_refused_stage0_for_a_lost_tunnel_makes_b_dial_again() {
     assert!(a.peer_info(b_vpn).await.is_some(), "B never dialed A again");
     assert!(a_reaches_b(&a, &b, b"after").await);
 }
+
+/// Replaying a peer's earlier stage-0 must also leave a tunnel we initiated
+/// intact: stage 2 carries the peer's own clock, so any stage 0 older than
+/// that handshake is stale regardless of which side initiated the current
+/// tunnel.
+#[tokio::test]
+async fn replaying_an_older_stage0_keeps_an_initiator_tunnel() {
+    let a_vpn: IpAddr = "10.100.0.1".parse().unwrap();
+    let b_vpn: IpAddr = "10.100.0.2".parse().unwrap();
+
+    let a_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let a_addr = a_sock.local_addr().unwrap();
+    let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay.local_addr().unwrap();
+    let stage0s: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+
+    let b = Session::new(config("host-b", vec![(a_vpn, relay_addr)]))
+        .await
+        .unwrap();
+    let b_addr = b.local_addr().unwrap();
+    let a = Session::from_socket(config("host-a", vec![(b_vpn, b_addr)]), a_sock)
+        .await
+        .unwrap();
+
+    let (r, s) = (relay.clone(), stage0s.clone());
+    let relay_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let (n, from) = r.recv_from(&mut buf).await.unwrap();
+            let packet = buf[..n].to_vec();
+            if from == a_addr {
+                let _ = r.send_to(&packet, b_addr).await;
+                continue;
+            }
+            let h = Header::parse(&packet).unwrap();
+            if h.type_ == message_type::HANDSHAKE && h.remote_index == 0 {
+                let mut s = s.lock().unwrap();
+                if !s.contains(&packet) {
+                    s.push(packet.clone());
+                }
+            }
+            let _ = r.send_to(&packet, a_addr).await;
+        }
+    });
+
+    // B dials A first; the relay captures B's stage-0.
+    b.connect(a_vpn).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // Later, A initiates a fresh tunnel to B.
+    a.connect(b_vpn).await.unwrap();
+    assert!(a_reaches_b(&a, &b, b"before").await);
+
+    // Replay B's older stage-0 to A from an unrelated socket.
+    let old_b_stage0 = stage0s.lock().unwrap()[0].clone();
+    UdpSocket::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .send_to(&old_b_stage0, a_addr)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        a_reaches_b(&a, &b, b"after").await,
+        "A dropped its initiator tunnel on an older stage-0 replay"
+    );
+    relay_task.abort();
+}

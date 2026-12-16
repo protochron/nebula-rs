@@ -124,9 +124,9 @@ struct Established {
     /// a firewall `PeerIdentity` for it (name/groups/networks).
     cert: Certificate,
     handshake_reply: Option<HandshakeReply>,
-    /// For a tunnel the peer initiated, the time its stage 0 carried (Go's
-    /// `lastHandshakeTime`). A stage 0 that is not newer cannot replace the
-    /// tunnel. `None` for a tunnel we initiated, which any stage 0 replaces.
+    /// The peer's handshake timestamp (Go's `lastHandshakeTime`), from stage 0
+    /// when the peer initiated or stage 2 when we initiated — both are on the
+    /// peer's clock. A stage 0 that is not newer cannot replace the tunnel.
     handshake_time: Option<u64>,
     /// The *peer's* local index, stamped on the `remote_index` header
     /// field of every data packet we send them (nebula's
@@ -370,9 +370,12 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
         // only when a new incoming tunnel appeared during this attempt.
         let current = inner.index_by_vpn_addr.get(&target).copied();
         if current != previous
-            && inner.vpn_addr > target
             && let Some(PeerState::Established(current)) =
                 current.and_then(|index| inner.peers_by_index.get_mut(&index))
+            && (inner.vpn_addr > target
+                || current
+                    .handshake_time
+                    .is_some_and(|time| time > their_details.time))
         {
             current.liveness = Some(Liveness::new());
             if let Some(tx) = ready {
@@ -389,7 +392,7 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
                 vpn_addr,
                 cert: their_cert,
                 handshake_reply: None,
-                handshake_time: None,
+                handshake_time: Some(their_details.time),
                 // The responder's index, learned from the stage-2 reply — where
                 // our outbound data packets go.
                 remote_index: their_details.responder_index,
@@ -420,12 +423,42 @@ fn handle_encrypted(inner: &mut Inner, hdr: &Header, aad: &[u8], body: &[u8]) {
     }
     out.truncate(len);
     let vpn_addr = peer.vpn_addr;
-    let from_lighthouse = peer
-        .cert
-        .details
-        .networks
+    let peer_networks: Vec<IpAddr> = peer.cert.details.networks.iter().map(|n| n.addr).collect();
+    let from_lighthouse = peer_networks
         .iter()
-        .any(|n| inner.lighthouses.contains(&n.addr));
+        .any(|addr| inner.lighthouses.contains(addr));
+    // An authenticated packet proves the peer holds this tunnel. If we also
+    // had a concurrent dial in flight that loses the lower-IP tie-break, retire
+    // it and wake its waiters now so `connect` does not stall until timeout
+    // when the peer refuses our older stage 0.
+    if inner.vpn_addr > vpn_addr
+        && inner.index_by_vpn_addr.get(&vpn_addr) == Some(&hdr.remote_index)
+    {
+        let mut superseded = Vec::new();
+        inner.peers_by_index.retain(|_, state| {
+            if let PeerState::Handshaking(pending) = state
+                && pending.previous != Some(hdr.remote_index)
+                && peer_networks.contains(&pending.target)
+            {
+                if let Some(tx) = pending.ready.take() {
+                    superseded.push(tx);
+                }
+                return false;
+            }
+            true
+        });
+        if !superseded.is_empty() {
+            if let Some(PeerState::Established(current)) =
+                inner.peers_by_index.get_mut(&hdr.remote_index)
+                && current.liveness.is_none()
+            {
+                current.liveness = Some(Liveness::new());
+            }
+            for tx in superseded {
+                let _ = tx.send(true);
+            }
+        }
+    }
     match hdr.type_ {
         header::message_type::MESSAGE => {
             if let Err(mpsc::error::TrySendError::Full(_)) =

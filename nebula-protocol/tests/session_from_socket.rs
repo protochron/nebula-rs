@@ -214,3 +214,176 @@ async fn recover_with_lost_retry(a: Session, b: Session) {
     .expect("dialer should reconnect without application traffic");
     assert_exchange(&a, &b).await;
 }
+
+#[tokio::test]
+async fn delayed_crossed_stage0_does_not_split_the_tunnel() {
+    use nebula_protocol::header::{Header, message_type};
+    use tokio::net::UdpSocket;
+
+    let a_vpn: IpAddr = "10.100.0.1".parse().unwrap();
+    let b_vpn: IpAddr = "10.100.0.2".parse().unwrap();
+
+    let proxy_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let mut a_cfg = config();
+    a_cfg
+        .static_hosts
+        .push((b_vpn, proxy_a.local_addr().unwrap()));
+    let a = Session::new(a_cfg).await.unwrap();
+    let b = Session::new(peer_config(proxy_b.local_addr().unwrap()))
+        .await
+        .unwrap();
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b.local_addr().unwrap();
+
+    let mut a_connect = Box::pin(a.connect(b_vpn));
+    let mut b_connect = Box::pin(b.connect(a_vpn));
+    // Start both dials so both emit stage 0 before either receives the other.
+    tokio::select! { biased; _ = &mut a_connect => panic!("a finished early"), () = std::future::ready(()) => {} }
+    tokio::select! { biased; _ = &mut b_connect => panic!("b finished early"), () = std::future::ready(()) => {} }
+
+    let mut buf = [0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), proxy_a.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let stage0_a = buf[..n].to_vec();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), proxy_b.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let stage0_b = buf[..n].to_vec();
+    assert_eq!(
+        Header::parse(&stage0_a).unwrap().type_,
+        message_type::HANDSHAKE
+    );
+    assert_eq!(
+        Header::parse(&stage0_b).unwrap().type_,
+        message_type::HANDSHAKE
+    );
+
+    // Deliver A's stage 0 to B, then B's stage 2 to A, completing A's tunnel
+    // BEFORE B's delayed stage 0 reaches A.
+    proxy_b.send_to(&stage0_a, b_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), proxy_b.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let stage2_b = buf[..n].to_vec();
+    proxy_a.send_to(&stage2_b, a_addr).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), a_connect)
+        .await
+        .expect("a.connect should complete")
+        .unwrap();
+
+    // Now deliver B's delayed stage 0 to A and transparently relay subsequent packets.
+    proxy_a.send_to(&stage0_b, a_addr).await.unwrap();
+    let relay = tokio::spawn(async move {
+        let mut ba = [0u8; 4096];
+        let mut bb = [0u8; 4096];
+        loop {
+            tokio::select! {
+                Ok((n, _)) = proxy_a.recv_from(&mut ba) => {
+                    let _ = proxy_b.send_to(&ba[..n], b_addr).await;
+                }
+                Ok((n, _)) = proxy_b.recv_from(&mut bb) => {
+                    let _ = proxy_a.send_to(&bb[..n], a_addr).await;
+                }
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), b_connect)
+        .await
+        .expect("b.connect should complete")
+        .unwrap();
+    assert_exchange(&a, &b).await;
+    relay.abort();
+}
+
+#[tokio::test]
+async fn stale_stage2_does_not_overwrite_newer_incoming_tunnel() {
+    use tokio::net::UdpSocket;
+
+    let a_vpn: IpAddr = "10.100.0.1".parse().unwrap();
+    let b_vpn: IpAddr = "10.100.0.2".parse().unwrap();
+
+    let proxy_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let mut a_cfg = config();
+    a_cfg
+        .static_hosts
+        .push((b_vpn, proxy_a.local_addr().unwrap()));
+    let a = Session::new(a_cfg).await.unwrap();
+    let b = Session::new(peer_config(proxy_b.local_addr().unwrap()))
+        .await
+        .unwrap();
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b.local_addr().unwrap();
+
+    let mut buf = [0u8; 4096];
+
+    // 1. A initiates handshake 1; B answers with stage2_b1 (held in flight).
+    let mut a_connect = Box::pin(a.connect(b_vpn));
+    tokio::select! { biased; _ = &mut a_connect => panic!("a finished early"), () = std::future::ready(()) => {} }
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), proxy_a.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let stage0_a = buf[..n].to_vec();
+    proxy_b.send_to(&stage0_a, b_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), proxy_b.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let stage2_b1 = buf[..n].to_vec();
+
+    // 2. Before stage2_b1 reaches A, B initiates a newer handshake 2 (stage0_b).
+    let mut b_connect = Box::pin(b.connect(a_vpn));
+    tokio::select! { biased; _ = &mut b_connect => panic!("b finished early"), () = std::future::ready(()) => {} }
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), proxy_b.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let stage0_b = buf[..n].to_vec();
+
+    // 3. A receives stage0_b (establishing handshake 2) and replies with stage2_a.
+    proxy_a.send_to(&stage0_b, a_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), proxy_a.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let stage2_a = buf[..n].to_vec();
+
+    // 4. Stale stage2_b1 arrives at A, then stage2_a arrives at B.
+    proxy_a.send_to(&stage2_b1, a_addr).await.unwrap();
+    proxy_b.send_to(&stage2_a, b_addr).await.unwrap();
+
+    let relay = tokio::spawn(async move {
+        let mut ba = [0u8; 4096];
+        let mut bb = [0u8; 4096];
+        loop {
+            tokio::select! {
+                Ok((n, _)) = proxy_a.recv_from(&mut ba) => {
+                    let _ = proxy_b.send_to(&ba[..n], b_addr).await;
+                }
+                Ok((n, _)) = proxy_b.recv_from(&mut bb) => {
+                    let _ = proxy_a.send_to(&bb[..n], a_addr).await;
+                }
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), a_connect)
+        .await
+        .expect("a.connect should complete")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), b_connect)
+        .await
+        .expect("b.connect should complete")
+        .unwrap();
+    assert_exchange(&a, &b).await;
+    relay.abort();
+}
