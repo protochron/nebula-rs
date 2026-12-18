@@ -343,26 +343,32 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
         }
         let previous = pending.previous;
         let target = pending.target;
+        let candidates = Arc::clone(&pending.candidates);
         let ready = pending.ready.take();
         inner.peers_by_index.remove(&hdr.remote_index);
         let Ok((their_details, keys)) = result else {
+            forget_discovered(inner, target, &candidates);
             return;
         };
         let Ok(their_cert) =
             Certificate::recombine(&their_details.cert, &keys.remote_static, Curve::Curve25519)
         else {
+            forget_discovered(inner, target, &candidates);
             return;
         };
         if inner.ca_pool.verify(&their_cert, now_unix()).is_err() {
+            forget_discovered(inner, target, &candidates);
             return;
         }
         // The right host answered if any of its networks is the address we
         // dialed (Go's correctHostResponded). Its first network, in
         // canonical order, is the address the tunnel is known by.
         let Some(vpn_addr) = their_cert.details.networks.first().map(|n| n.addr) else {
+            forget_discovered(inner, target, &candidates);
             return;
         };
         if !their_cert.details.networks.iter().any(|n| n.addr == target) {
+            forget_discovered(inner, target, &candidates);
             return;
         }
         // Crossed handshakes can otherwise leave each side using the
@@ -1177,6 +1183,43 @@ mod tests {
             session.connect(peer).await,
             Err(Error::Timeout("handshake"))
         ));
+        let mut retry = Box::pin(session.resolve(peer));
+        assert_waiting(retry.as_mut()).await;
+        assert!(
+            session
+                .inner
+                .lock()
+                .await
+                .lighthouse_waiters
+                .contains_key(&peer)
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_peer_at_discovered_address_allows_a_fresh_lookup() {
+        let session = test_session().await;
+        let peer: IpAddr = "10.100.0.9".parse().unwrap();
+        let lighthouse: IpAddr = "10.100.0.20".parse().unwrap();
+        // A different valid Nebula host (10.100.0.2) now occupies the UDP
+        // address previously cached for 10.100.0.9.
+        let wrong_peer = Session::new(SessionConfig {
+            ca_cert_pem: include_bytes!("../tests/fixtures/ca.crt").to_vec(),
+            host_cert_pem: include_bytes!("../tests/fixtures/host-b.crt").to_vec(),
+            host_key_pem: include_bytes!("../tests/fixtures/host-b.key").to_vec(),
+            cipher: Cipher::AesGcm,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            lighthouses: vec![],
+            static_hosts: vec![],
+        })
+        .await
+        .unwrap();
+        let candidate = wrong_peer.local_addr().unwrap();
+        {
+            let mut inner = session.inner.lock().await;
+            inner.lighthouses.push(lighthouse);
+            inner.discovered_addrs.insert(peer, Arc::from([candidate]));
+        }
+        assert!(session.connect(peer).await.is_err());
         let mut retry = Box::pin(session.resolve(peer));
         assert_waiting(retry.as_mut()).await;
         assert!(
