@@ -410,7 +410,7 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
 
 // Only authenticated traffic counts as proof of liveness. In particular,
 // an unauthenticated RecvError must never tear down a working tunnel.
-fn handle_encrypted(inner: &mut Inner, hdr: &Header, aad: &[u8], body: &[u8]) {
+fn handle_encrypted(inner: &mut Inner, hdr: &Header, aad: &[u8], body: &[u8], from: SocketAddr) {
     let Some(PeerState::Established(peer)) = inner.peers_by_index.get_mut(&hdr.remote_index) else {
         return;
     };
@@ -421,6 +421,7 @@ fn handle_encrypted(inner: &mut Inner, hdr: &Header, aad: &[u8], body: &[u8]) {
     else {
         return;
     };
+    peer.remote = from;
     if let Some(watch) = &mut peer.liveness {
         *watch = Liveness::new();
     }
@@ -748,7 +749,7 @@ fn spawn_recv_loop(
                 header::message_type::MESSAGE
                 | header::message_type::LIGHTHOUSE
                 | header::message_type::TEST => {
-                    handle_encrypted(&mut inner_guard, &hdr, header_bytes, body);
+                    handle_encrypted(&mut inner_guard, &hdr, header_bytes, body, from);
                 }
                 _ => {}
             }
@@ -1273,7 +1274,7 @@ mod tests {
             let length = sender
                 .encrypt(header.message_counter, &aad, payload, &mut out)
                 .unwrap();
-            handle_encrypted(inner, &header, &aad, &out[..length]);
+            handle_encrypted(inner, &header, &aad, &out[..length], "127.0.0.1:12345".parse().unwrap());
         };
         for _ in 0..INBOX_CAPACITY + 5 {
             deliver(&mut inner, b"accepted");
