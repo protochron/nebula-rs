@@ -657,12 +657,18 @@ fn maintain(inner: &mut Inner) {
     }
     for (addr, remote) in retries {
         if !pending_targets.contains(&addr) {
-            let candidates = inner
+            let candidates = if let Some(addrs) = inner
                 .static_addrs
                 .get(&addr)
                 .or_else(|| inner.discovered_addrs.get(&addr))
-                .cloned()
-                .unwrap_or_else(|| Arc::from([remote]));
+            {
+                Arc::clone(addrs)
+            } else {
+                if !inner.lighthouses.is_empty() {
+                    send_lighthouse_query(inner, addr);
+                }
+                Arc::from([remote])
+            };
             let _ = begin_handshake(inner, addr, candidates, None);
         }
     }
