@@ -404,3 +404,141 @@ async fn device_write_failure_terminates_the_listener() {
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
 }
+
+/// When node A queues outbound packets behind an unreachable `connect(B)`
+/// (for instance, B is behind NAT) and B connects inbound to A in the
+/// meantime, A must flush its queued packets and forward replies over the
+/// live inbound tunnel instead of stalling until timeout and dropping them.
+#[tokio::test]
+async fn inbound_tunnel_flushes_pending_outbound_packets_without_dropping() {
+    let ca = fixture("ca.crt");
+    let a_ip = Ipv4Addr::new(10, 100, 0, 1);
+    let b_ip = Ipv4Addr::new(10, 100, 0, 2);
+    let a_vpn = IpAddr::V4(a_ip);
+    let b_vpn = IpAddr::V4(b_ip);
+    let a_assigned: Vec<IpNet> = vec!["10.100.0.1/16".parse().unwrap()];
+    let b_assigned: Vec<IpNet> = vec!["10.100.0.2/16".parse().unwrap()];
+
+    // Silent UDP socket stands in for B's unreachable NAT endpoint.
+    let silent_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    let a_session = Session::new(SessionConfig {
+        ca_cert_pem: ca.clone(),
+        host_cert_pem: fixture("host-a.crt"),
+        host_key_pem: fixture("host-a.key"),
+        cipher: Cipher::AesGcm,
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        lighthouses: vec![],
+        static_hosts: vec![(b_vpn, silent_b.local_addr().unwrap())],
+    })
+    .await
+    .unwrap();
+    let a_local = a_session.local_addr().unwrap();
+
+    let b_session = Session::new(SessionConfig {
+        ca_cert_pem: ca,
+        host_cert_pem: fixture("host-b.crt"),
+        host_key_pem: fixture("host-b.key"),
+        cipher: Cipher::AesGcm,
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        lighthouses: vec![],
+        static_hosts: vec![(a_vpn, a_local)],
+    })
+    .await
+    .unwrap();
+
+    let (a_tun_fd, a_tun_test) = fake_tun();
+    let (b_tun_fd, b_tun_test) = fake_tun();
+
+    let a_listener = Listener::new(
+        ListenerConfig {
+            firewall_rules: allow_any(a_assigned.clone()),
+            firewall_options: fw_options(),
+            assigned_networks: a_assigned,
+            unsafe_networks: vec![],
+            ca_name: "nebula-protocol interop CA".into(),
+            ca_sha: String::new(),
+        },
+        a_session,
+        a_tun_fd,
+    )
+    .unwrap();
+    let stats_a = a_listener.stats();
+
+    let b_listener = Listener::new(
+        ListenerConfig {
+            firewall_rules: allow_any(b_assigned.clone()),
+            firewall_options: fw_options(),
+            assigned_networks: b_assigned,
+            unsafe_networks: vec![],
+            ca_name: "nebula-protocol interop CA".into(),
+            ca_sha: String::new(),
+        },
+        b_session,
+        b_tun_fd,
+    )
+    .unwrap();
+
+    let task_a = tokio::spawn(async move { a_listener.run().await });
+    let task_b = tokio::spawn(async move { b_listener.run().await });
+
+    let make_pkt = |src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]| {
+        let mut udp = 1111u16.to_be_bytes().to_vec();
+        udp.extend_from_slice(&2222u16.to_be_bytes());
+        udp.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(payload);
+        let total = 20 + udp.len();
+        let mut ip = vec![0x45, 0x00];
+        ip.extend_from_slice(&(total as u16).to_be_bytes());
+        ip.extend_from_slice(&[0, 0, 0x40, 0x00, 64, 17, 0, 0]);
+        ip.extend_from_slice(&src.octets());
+        ip.extend_from_slice(&dst.octets());
+        ip.extend_from_slice(&udp);
+        ip
+    };
+
+    // 1. A tries to send to B first; connect(B) cannot reach silent_b.
+    a_tun_test.send(&make_pkt(a_ip, b_ip, b"first")).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // 2. B connects inbound to A and sends a packet through the mesh.
+    b_tun_test.send(&make_pkt(b_ip, a_ip, b"from-b")).unwrap();
+    a_tun_test
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let a_tun_recv = a_tun_test.try_clone().unwrap();
+    let inbound = tokio::task::spawn_blocking(move || {
+        let mut buf = [0u8; 2048];
+        let n = a_tun_recv.recv(&mut buf)?;
+        Ok::<_, std::io::Error>(buf[..n].to_vec())
+    })
+    .await
+    .unwrap()
+    .expect("A should receive B's inbound packet");
+    assert!(inbound.ends_with(b"from-b"));
+
+    // 3. A sends a reply over the now-live tunnel. Both the queued "first"
+    //    packet and the "reply" packet must arrive on B promptly (well before
+    //    connect()'s 5s handshake timeout) in FIFO order.
+    a_tun_test.send(&make_pkt(a_ip, b_ip, b"reply")).unwrap();
+    b_tun_test
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let got = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 2048];
+        for _ in 0..2 {
+            let n = b_tun_test.recv(&mut buf)?;
+            out.push(buf[28..n].to_vec());
+        }
+        Ok::<_, std::io::Error>(out)
+    })
+    .await
+    .unwrap()
+    .expect("queued and reply packets should arrive over the live inbound tunnel");
+    task_a.abort();
+    task_b.abort();
+    assert_eq!(got, vec![b"first".to_vec(), b"reply".to_vec()]);
+    assert_eq!(stats_a.outbound_connect_drops(), 0);
+}
