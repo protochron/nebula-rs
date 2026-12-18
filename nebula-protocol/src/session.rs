@@ -370,7 +370,7 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
         // only when a new incoming tunnel appeared during this attempt.
         let current = inner.index_by_vpn_addr.get(&target).copied();
         if current != previous
-            && inner.vpn_addr > target
+            && inner.vpn_addr > vpn_addr
             && let Some(PeerState::Established(current)) =
                 current.and_then(|index| inner.peers_by_index.get_mut(&index))
         {
